@@ -91,11 +91,19 @@ impl<const N: usize> Decode for FieldArray<N> {
             });
         }
 
-        let arr = std::array::from_fn(|i| {
+        let mut arr = [F::ZERO; N];
+        for (i, elem) in arr.iter_mut().enumerate() {
             let start = i * F::NUM_BYTES;
             let chunk = bytes[start..start + F::NUM_BYTES].try_into().unwrap();
-            F::new(u32::from_le_bytes(chunk))
-        });
+            let value = u32::from_le_bytes(chunk);
+            if value >= F::ORDER_U32 {
+                return Err(DecodeError::BytesInvalid(format!(
+                    "Non-canonical field element at index {i}: {value} >= {}",
+                    F::ORDER_U32
+                )));
+            }
+            *elem = F::new(value);
+        }
 
         Ok(Self(arr))
     }
@@ -290,6 +298,23 @@ mod tests {
             assert_eq!(expected, expected_len);
         } else {
             panic!("Expected InvalidByteLength error");
+        }
+    }
+
+    #[test]
+    fn test_ssz_decode_rejects_non_canonical_elements() {
+        for bad_val in [F::ORDER_U32, F::ORDER_U32 + 1, u32::MAX] {
+            for idx in 0..SMALL_SIZE {
+                let mut bytes = vec![0u8; SMALL_SIZE * F::NUM_BYTES];
+                let start = idx * F::NUM_BYTES;
+                bytes[start..start + F::NUM_BYTES].copy_from_slice(&bad_val.to_le_bytes());
+
+                let result = FieldArray::<SMALL_SIZE>::from_ssz_bytes(&bytes);
+                assert!(
+                    matches!(result, Err(DecodeError::BytesInvalid(_))),
+                    "Should reject non-canonical field element {bad_val} at index {idx}, got {result:?}"
+                );
+            }
         }
     }
 
