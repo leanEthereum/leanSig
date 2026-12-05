@@ -1642,11 +1642,25 @@ mod tests {
 
         // Test SecretKey serialization
         let sk_encoded = sk.as_ssz_bytes();
-        let sk_decoded = <Sig as SignatureScheme>::SecretKey::from_ssz_bytes(&sk_encoded).unwrap();
+        let mut sk_decoded =
+            <Sig as SignatureScheme>::SecretKey::from_ssz_bytes(&sk_encoded).unwrap();
         // Sign with decoded key
         let sig2 = Sig::sign(&sk_decoded, epoch + 1, &message).unwrap();
         // Verify signature from decoded key validates
         assert!(Sig::verify(&pk, epoch + 1, &message, &sig2));
+
+        // Save after the first window shift, then resume preparation from those bytes.
+        sk_decoded.advance_preparation();
+        let encoded = sk_decoded.as_ssz_bytes();
+        let mut restored = <Sig as SignatureScheme>::SecretKey::from_ssz_bytes(&encoded).unwrap();
+        assert_eq!(restored.get_prepared_interval(), 8..24);
+
+        restored.advance_preparation();
+        assert_eq!(restored.get_prepared_interval(), 16..32);
+        for epoch in [16, 24] {
+            let signature = Sig::sign(&restored, epoch, &message).unwrap();
+            assert!(Sig::verify(&pk, epoch, &message, &signature));
+        }
     }
 
     proptest! {
