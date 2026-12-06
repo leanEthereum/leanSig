@@ -74,7 +74,9 @@ pub fn encode_epoch<const TWEAK_LEN_FE: usize>(epoch: u32) -> [F; TWEAK_LEN_FE] 
 /// Function to decode a vector of field elements into
 /// a vector of DIMENSION many chunks. One chunk is
 /// between 0 and BASE - 1 (inclusive).
-/// BASE and DIMENSION up to 2^8 (inclusive) are supported
+/// BASE and DIMENSION up to 2^8 (inclusive) are supported.
+/// Injective iff `F::ORDER_U64^HASH_LEN_FE <= BASE^DIMENSION`;
+/// callers must enforce this (see `decode_is_injective`).
 fn decode_to_chunks<const DIMENSION: usize, const BASE: usize, const HASH_LEN_FE: usize>(
     field_elements: &[F; HASH_LEN_FE],
 ) -> [u8; DIMENSION] {
@@ -90,6 +92,62 @@ fn decode_to_chunks<const DIMENSION: usize, const BASE: usize, const HASH_LEN_FE
         acc /= BASE;
         chunk
     })
+}
+
+/// Limb capacity for `decode_is_injective`: matches `HASH_LEN_FE <= 24`,
+/// so `p^hash_len_fe < (2^64)^24 = 2^(64 * MAX_LIMBS)` for any `p: u64`.
+const MAX_LIMBS: usize = 24;
+
+/// Multiplies a little-endian multi-limb integer in place by `factor`, returning the overflow carry.
+const fn mul_limbs_u64(limbs: &mut [u64; MAX_LIMBS], factor: u64) -> u64 {
+    let mut carry = 0u128;
+    let mut i = 0;
+    while i < MAX_LIMBS {
+        let prod = (limbs[i] as u128) * (factor as u128) + carry;
+        limbs[i] = prod as u64;
+        carry = prod >> 64;
+        i += 1;
+    }
+    carry as u64
+}
+
+/// Exact check of `p^hash_len_fe <= base^dimension` for `decode_to_chunks` injectivity.
+///
+/// Fails closed (panics / compile error in `const`) if `p^hash_len_fe` overflows
+/// `MAX_LIMBS` `u64` limbs. Because `lhs < 2^(64 * MAX_LIMBS)` is established first,
+/// any non-zero carry while forming `rhs = base^dimension` proves `rhs >= 2^(64 * MAX_LIMBS) > lhs`.
+const fn decode_is_injective(p: u64, hash_len_fe: usize, base: u64, dimension: usize) -> bool {
+    let mut lhs = [0u64; MAX_LIMBS];
+    let mut rhs = [0u64; MAX_LIMBS];
+    lhs[0] = 1;
+    rhs[0] = 1;
+
+    let mut i = 0;
+    while i < hash_len_fe {
+        let carry = mul_limbs_u64(&mut lhs, p);
+        assert!(
+            carry == 0,
+            "decode_is_injective: p^hash_len_fe exceeds MAX_LIMBS limbs"
+        );
+        i += 1;
+    }
+
+    let mut i = 0;
+    while i < dimension {
+        if mul_limbs_u64(&mut rhs, base) != 0 {
+            return true;
+        }
+        i += 1;
+    }
+
+    let mut i = MAX_LIMBS;
+    while i > 0 {
+        i -= 1;
+        if lhs[i] != rhs[i] {
+            return lhs[i] < rhs[i];
+        }
+    }
+    true
 }
 
 /// Hashes the public parameter, the epoch, the randomness, and the message using Poseidon1 over
@@ -273,15 +331,15 @@ where
             // Injective decoding to chunks
             //
             // The hash output (η' field elements) is decoded via Decode_{p,η',w}
-            // (DKKW25): interpret the η' elements as one big integer
-            // and express it in base w to get DIMENSION chunks.
+            // (DKKW25): interpret the η' elements as one integer in [0, p^η' - 1]
+            // and express it in base w with DIMENSION digits.
             //
-            // For injectivity, the big integer must have enough room:
-            //   p^η'  ≤  w^DIMENSION
-            //   ⟹  ⌊log2(p)⌋ * HASH_LEN_FE  ≤  DIMENSION * ⌈log2(w)⌉
-            let chunk_size = (usize::BITS - (BASE - 1).leading_zeros()) as usize;
+            // Decoding is injective iff every hash output fits in DIMENSION base-w digits:
+            //   p^HASH_LEN_FE ≤ BASE^DIMENSION
+            // We check this inequality exactly so non-injective parameter sets cannot pass
+            // via permissive bit-length rounding and valid non-power-of-two bases are accepted.
             assert!(
-                bits_per_fe * HASH_LEN_FE <= DIMENSION * chunk_size,
+                decode_is_injective(F::ORDER_U64, HASH_LEN_FE, BASE as u64, DIMENSION),
                 "Poseidon Message Hash: not enough chunks to decode the hash output"
             );
         }
@@ -297,6 +355,35 @@ where
         Ok(decode_to_chunks::<DIMENSION, BASE, HASH_LEN_FE>(&hash_fe).to_vec())
     }
 }
+
+#[cfg(doctest)]
+/// Rejects issue #57 counterexample (`p^8 > 2^240`, where distinct inputs
+/// `x = 0` and `y = 2^240 < p^8` collide under `decode_to_chunks::<240, 2, 8>`):
+/// ```compile_fail,E0080
+/// use leansig::symmetric::message_hash::{MessageHash, poseidon::PoseidonMessageHash};
+/// let _ = PoseidonMessageHash::<4, 8, 8, 240, 2, 2, 9>::apply as fn(_, _, _, _) -> _;
+/// ```
+/// Rejects tight KoalaBear boundary (`p^8 > 2^247`):
+/// ```compile_fail,E0080
+/// use leansig::symmetric::message_hash::{MessageHash, poseidon::PoseidonMessageHash};
+/// let _ = PoseidonMessageHash::<4, 8, 8, 247, 2, 2, 9>::apply as fn(_, _, _, _) -> _;
+/// ```
+/// Accepts tight valid KoalaBear boundary (`p^8 <= 2^248`):
+/// ```
+/// use leansig::symmetric::message_hash::{MessageHash, poseidon::PoseidonMessageHash};
+/// let _ = PoseidonMessageHash::<4, 8, 8, 248, 2, 2, 9>::apply as fn(_, _, _, _) -> _;
+/// ```
+/// Rejects non-power-of-two `BASE = 3` below threshold (`p^1 > 3^19`):
+/// ```compile_fail,E0080
+/// use leansig::symmetric::message_hash::{MessageHash, poseidon::PoseidonMessageHash};
+/// let _ = PoseidonMessageHash::<4, 4, 1, 19, 3, 2, 9>::apply as fn(_, _, _, _) -> _;
+/// ```
+/// Accepts non-power-of-two `BASE = 3` at threshold (`p^1 <= 3^20`):
+/// ```
+/// use leansig::symmetric::message_hash::{MessageHash, poseidon::PoseidonMessageHash};
+/// let _ = PoseidonMessageHash::<4, 4, 1, 20, 3, 2, 9>::apply as fn(_, _, _, _) -> _;
+/// ```
+mod decode_injectivity_doctests {}
 
 // Example instantiations
 #[cfg(test)]
@@ -685,6 +772,82 @@ mod tests {
             expected_bigint, reconstructed_bigint,
             "Reconstructed bigint from chunks does not match bigint from field elements"
         );
+    }
+
+    #[test]
+    fn test_decode_is_injective_boundaries() {
+        let p = F::ORDER_U64;
+
+        // Issue #57 counterexample and tight KoalaBear boundary for HASH_LEN_FE = 8, BASE = 2
+        assert!(!decode_is_injective(p, 8, 2, 240));
+        assert!(!decode_is_injective(p, 8, 2, 247));
+        assert!(decode_is_injective(p, 8, 2, 248));
+
+        // All four shipped KoalaBear HASH_LEN_FE = 5 parameter boundaries
+        for (base, dim) in [(2, 155), (4, 78), (16, 39), (256, 20)] {
+            assert!(decode_is_injective(p, 5, base, dim));
+            assert!(!decode_is_injective(p, 5, base, dim - 1));
+        }
+
+        // Non-power-of-two bases (BASE = 3 and BASE = 255)
+        assert!(!decode_is_injective(p, 1, 3, 19));
+        assert!(decode_is_injective(p, 1, 3, 20));
+        assert!(!decode_is_injective(p, 5, 3, 97));
+        assert!(decode_is_injective(p, 5, 3, 98));
+        assert!(!decode_is_injective(p, 5, 255, 19));
+        assert!(decode_is_injective(p, 5, 255, 20));
+
+        // Exact equality (p^hash_len_fe == base^dimension) is injective
+        assert!(decode_is_injective(4, 3, 2, 6));
+        assert!(!decode_is_injective(4, 3, 2, 5));
+        assert!(decode_is_injective(1u64 << 32, 4, 256, 16));
+        assert!(!decode_is_injective(1u64 << 32, 4, 256, 15));
+
+        // Multi-limb lower-limb tie-breaking where top non-zero limb (limb[1] = 1) is equal:
+        // ((1 << 32) + 1)^2 = [2^33 + 1, 1], 2^64 = [0, 1], 3^41 = [18026252303461234787, 1]
+        assert!(!decode_is_injective((1u64 << 32) + 1, 2, 2, 64));
+        assert!(decode_is_injective((1u64 << 32) + 1, 2, 3, 41));
+
+        // DIMENSION = 0 edge cases
+        assert!(decode_is_injective(p, 0, 2, 0));
+        assert!(!decode_is_injective(p, 1, 2, 0));
+
+        // Maximum u64 modulus (u64::MAX) at MAX_LIMBS capacity and rhs-carry early exit
+        // (256^192 = 2^1536 > (2^64 - 1)^24)
+        assert!(!decode_is_injective(u64::MAX, MAX_LIMBS, 256, 191));
+        assert!(decode_is_injective(u64::MAX, MAX_LIMBS, 256, 192));
+    }
+
+    #[test]
+    fn test_decode_is_injective_matches_biguint_exhaustively() {
+        let p = F::ORDER_U64;
+        let p_big = BigUint::from(p);
+        for h in 1..=MAX_LIMBS {
+            let lhs = p_big.pow(h as u32);
+            for base in 2..=256u64 {
+                let mut rhs = BigUint::from(1u8);
+                let mut dim = 0usize;
+                while rhs < lhs {
+                    rhs *= base;
+                    dim += 1;
+                }
+                assert!(
+                    !decode_is_injective(p, h, base, dim - 1),
+                    "expected false for h={h}, base={base}, dim={}",
+                    dim - 1
+                );
+                assert!(
+                    decode_is_injective(p, h, base, dim),
+                    "expected true for h={h}, base={base}, dim={dim}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "p^hash_len_fe exceeds MAX_LIMBS limbs")]
+    fn test_decode_is_injective_lhs_overflow_panics() {
+        let _ = decode_is_injective(u64::MAX, MAX_LIMBS + 1, 2, 1);
     }
 
     proptest! {
