@@ -19,10 +19,13 @@ def format_time(nanoseconds):
 
 def extract_data(root_dir, include_intervals=False):
     """
-    Traverse the directory structure and collect benchmark data.
+    Collect estimates from the latest Criterion run for each benchmark.
     """
     results = defaultdict(dict)  # {benchmark_name: {category: value}}
     for root, dirs, files in os.walk(root_dir):
+        # Criterion also writes estimates for baselines and relative changes.
+        if os.path.basename(root) != "new":
+            continue
         for file in files:
             if file == "estimates.json":
                 parts = os.path.normpath(root).split(os.sep)

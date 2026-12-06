@@ -99,7 +99,8 @@ By default, key generation is not benchmarked. There are two options to benchmar
 1. add the option `--features with-gen-benches-poseidon` or `--features with-gen-benches-poseidon-top-level` to `cargo bench`. Note that this will make benchmarks very slow, as key generation will be repeated within the benchmarks. Especially for Poseidon, this is not recommended.
 2. use code similar to the one provided in `src/bin/main.rs` and run it with `cargo run --release`.
 
-If criterion only generates json files, one way to extract all means for all benchmarks easily (without re-running criterion) is to run
+To report the latest run of each benchmark without re-running Criterion, run the script below.
+It reads estimates from each benchmark's `new` directory, excluding saved baselines and relative changes.
 
 ```
 python3 benchmark-mean.py target
