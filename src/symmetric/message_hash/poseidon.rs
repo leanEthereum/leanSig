@@ -92,6 +92,34 @@ fn decode_to_chunks<const DIMENSION: usize, const BASE: usize, const HASH_LEN_FE
     })
 }
 
+/// Returns `true` iff decoding a Poseidon hash output of `hash_len_fe` field
+/// elements over a field of order `order` into `dimension` base-`base` chunks
+/// (as [`decode_to_chunks`] does) is injective.
+///
+/// Injectivity requires `order^hash_len_fe <= base^dimension`. Comparing the two
+/// sides by bit length, a *sufficient* condition is
+///
+/// ```text
+///   ceil(log2(order)) * hash_len_fe  <=  dimension * floor(log2(base))
+/// ```
+///
+/// The left side is rounded up and the right side down, so whenever it holds the
+/// exact inequality holds too. `base >= 2` is checked by the caller.
+const fn decode_to_chunks_is_injective(
+    order: u64,
+    hash_len_fe: usize,
+    dimension: usize,
+    base: usize,
+) -> bool {
+    let ceil_log2_order = if order.is_power_of_two() {
+        order.ilog2() as usize
+    } else {
+        order.ilog2() as usize + 1
+    };
+    let floor_log2_base = base.ilog2() as usize;
+    ceil_log2_order * hash_len_fe <= dimension * floor_log2_base
+}
+
 /// Hashes the public parameter, the epoch, the randomness, and the message using Poseidon1 over
 /// 24 field elements, in compression mode. (the total input length must be at most 24)
 pub(crate) fn poseidon_message_hash_fe<
@@ -278,11 +306,14 @@ where
             //
             // For injectivity, the big integer must have enough room:
             //   p^η'  ≤  w^DIMENSION
-            //   ⟹  ⌊log2(p)⌋ * HASH_LEN_FE  ≤  DIMENSION * ⌈log2(w)⌉
-            let chunk_size = (usize::BITS - (BASE - 1).leading_zeros()) as usize;
+            // A sufficient bit-length condition (left rounded up, right down) is
+            //   ⌈log2(p)⌉ * HASH_LEN_FE  ≤  DIMENSION * ⌊log2(w)⌋
+            // The previous check used ⌊log2(p)⌋ on the left and ⌈log2(w)⌉ on the
+            // right, both in the permissive direction, so it was necessary but
+            // not sufficient (leanSig issue #57).
             assert!(
-                bits_per_fe * HASH_LEN_FE <= DIMENSION * chunk_size,
-                "Poseidon Message Hash: not enough chunks to decode the hash output"
+                decode_to_chunks_is_injective(F::ORDER_U64, HASH_LEN_FE, DIMENSION, BASE),
+                "Poseidon Message Hash: not enough chunks to decode the hash output injectively"
             );
         }
 
@@ -339,6 +370,22 @@ mod tests {
         let randomness = PoseidonMessageHashW1::rand(&mut rng);
 
         PoseidonMessageHashW1::apply(&parameter, epoch, &randomness, &message).unwrap();
+    }
+
+    #[test]
+    fn decode_injectivity_guard_is_sufficient() {
+        // KoalaBear: ceil(log2 p) = 31, floor(log2 p) = 30.
+        let p = F::ORDER_U64;
+
+        // Issue #57 counterexample: the previous necessary-only check accepted
+        // HASH_LEN_FE = 8, DIMENSION = 240, w = 2 (30*8 = 240 <= 240*1 = 240),
+        // yet p^8 ~= 2^247.9 > 2^240 = w^DIMENSION, so decoding is not injective.
+        // The tightened check rejects it (31*8 = 248 > 240*1 = 240).
+        assert!(!decode_to_chunks_is_injective(p, 8, 240, 2));
+
+        // Every shipped instantiation still satisfies the tightened check.
+        assert!(decode_to_chunks_is_injective(p, 8, 32, 256)); // 248 <= 256
+        assert!(decode_to_chunks_is_injective(p, 8, 256, 2)); // 248 <= 256
     }
 
     #[test]
