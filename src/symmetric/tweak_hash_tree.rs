@@ -259,6 +259,15 @@ pub struct HashTreeOpening<TH: TweakableHash> {
     co_path: Vec<TH::Domain>,
 }
 
+impl<TH: TweakableHash> HashTreeOpening<TH> {
+    /// Returns the Merkle authentication co-path depth.
+    #[inline]
+    #[must_use]
+    pub const fn depth(&self) -> usize {
+        self.co_path.len()
+    }
+}
+
 impl<TH: TweakableHash> Encode for HashTreeOpening<TH> {
     fn is_ssz_fixed_len() -> bool {
         false
@@ -604,25 +613,13 @@ pub fn hash_tree_verify<TH: TweakableHash>(
     // given the length of the path, we know how
     // large the tree was. So we can check if the
     // position makes sense.
+    // Check tree depth BEFORE `1u64 << depth` so untrusted SSZ openings (`depth <= 64`)
+    // never trigger shift overflow in overflow-checked / debug builds.
     let depth = opening.co_path.len();
-    let num_leafs: u64 = 1 << depth;
-
-    debug_assert!(
-        depth <= 32,
-        "Hash-Tree verify: Tree depth must be at most 32"
-    );
-
-    debug_assert!(
-        (position as u64) < num_leafs,
-        "Hash-Tree verify: Position and Path Length not compatible"
-    );
-
-    // some sanity checks: Tree depth must be at most 32
-    // and Position and Path Length must be compatible
-    // we let verification reject if this does not hold.
     if depth > 32 {
         return false;
     }
+    let num_leafs: u64 = 1u64 << depth;
     if (position as u64) >= num_leafs {
         return false;
     }
@@ -1159,6 +1156,39 @@ mod tests {
             position,
             leaf,
             &path_from_decoded
+        ));
+    }
+
+    #[test]
+    fn test_hash_tree_verify_rejects_oversized_depth_and_out_of_range_position() {
+        let mut rng = rand::rng();
+        let parameter = TestTH::rand_parameter(&mut rng);
+        let root = TestTH::rand_domain(&mut rng);
+        let leaf = [TestTH::rand_domain(&mut rng), TestTH::rand_domain(&mut rng)];
+
+        // Untrusted SSZ-decoded openings with depth > 32 (including 64, which would overflow
+        // an unguarded `1u64 << depth` shift) must return false without panicking.
+        for bad_depth in [33usize, 63, 64, 65] {
+            let co_path: Vec<_> = (0..bad_depth)
+                .map(|_| TestTH::rand_domain(&mut rng))
+                .collect();
+            let opening = HashTreeOpening::<TestTH> { co_path };
+            let decoded =
+                HashTreeOpening::<TestTH>::from_ssz_bytes(&opening.as_ssz_bytes()).unwrap();
+            assert_eq!(decoded.depth(), bad_depth);
+            assert!(!hash_tree_verify(&parameter, &root, 0, &leaf, &decoded));
+        }
+
+        // Position outside `2^depth` leaves must also return false cleanly in debug & release builds.
+        let depth_2_opening = HashTreeOpening::<TestTH> {
+            co_path: (0..2).map(|_| TestTH::rand_domain(&mut rng)).collect(),
+        };
+        assert!(!hash_tree_verify(
+            &parameter,
+            &root,
+            4,
+            &leaf,
+            &depth_2_opening
         ));
     }
 
