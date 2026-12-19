@@ -958,6 +958,9 @@ where
         if sig.hashes.len() != IE::DIMENSION {
             return false;
         }
+        if sig.path.depth() != LOG_LIFETIME {
+            return false;
+        }
 
         // first get back the codeword and make sure
         // encoding succeeded with the given randomness.
@@ -1647,6 +1650,52 @@ mod tests {
         let sig2 = Sig::sign(&sk_decoded, epoch + 1, &message).unwrap();
         // Verify signature from decoded key validates
         assert!(Sig::verify(&pk, epoch + 1, &message, &sig2));
+    }
+
+    #[test]
+    fn test_verify_rejects_mismatched_copath_depth() {
+        type PRF = ShakePRFtoF<7, 5>;
+        type TH = PoseidonTweakW1L5;
+        type MH = PoseidonMessageHashW1;
+        const BASE: usize = MH::BASE;
+        const NUM_CHUNKS: usize = MH::DIMENSION;
+        const MAX_CHUNK_VALUE: usize = BASE - 1;
+        const EXPECTED_SUM: usize = NUM_CHUNKS * MAX_CHUNK_VALUE / 2;
+        type IE = TargetSumEncoding<MH, EXPECTED_SUM>;
+        const LOG_LIFETIME: usize = 6;
+        type Sig = GeneralizedXMSSSignatureScheme<PRF, IE, TH, LOG_LIFETIME>;
+
+        let mut rng = rng();
+        let (pk, sk) = Sig::key_gen(&mut rng, 0, 1 << LOG_LIFETIME);
+        let message = rng.random();
+        let epoch = 0u32;
+        let signature = Sig::sign(&sk, epoch, &message).unwrap();
+        assert!(Sig::verify(&pk, epoch, &message, &signature));
+
+        // Truncate the SSZ-encoded Merkle opening from depth `LOG_LIFETIME` (6) to
+        // `LOG_LIFETIME / 2` (3), matching `sk.left_bottom_tree.root()`.
+        let domain_bytes = pk.root.ssz_bytes_len();
+        let full_path_ssz = signature.path.as_ssz_bytes();
+        let half_depth = LOG_LIFETIME / 2;
+        let truncated_path =
+            HashTreeOpening::<TH>::from_ssz_bytes(&full_path_ssz[..4 + half_depth * domain_bytes])
+                .unwrap();
+        assert_eq!(truncated_path.depth(), half_depth);
+
+        let truncated_sig = GeneralizedXMSSSignature::<IE, TH> {
+            path: truncated_path,
+            rho: signature.rho,
+            hashes: signature.hashes,
+        };
+        let subtree_pk = GeneralizedXMSSPublicKey::<TH> {
+            root: sk.left_bottom_tree.root(),
+            parameter: pk.parameter,
+        };
+
+        // `Sig::verify` must bind the opening depth to `LOG_LIFETIME` and reject both against
+        // the honest public key and against a public key rooted at the depth-3 subtree root.
+        assert!(!Sig::verify(&pk, epoch, &message, &truncated_sig));
+        assert!(!Sig::verify(&subtree_pk, epoch, &message, &truncated_sig));
     }
 
     proptest! {
