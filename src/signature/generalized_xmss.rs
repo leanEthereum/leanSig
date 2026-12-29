@@ -1160,9 +1160,8 @@ mod tests {
 
         let sig1 = Sig::sign(&sk, epoch, &message).unwrap();
         let sig2 = Sig::sign(&sk, epoch, &message).unwrap();
-        let rho1 = sig1.rho;
-        let rho2 = sig2.rho;
-        assert_eq!(rho1, rho2);
+
+        assert_eq!(sig1.as_ssz_bytes(), sig2.as_ssz_bytes());
     }
 
     #[test]

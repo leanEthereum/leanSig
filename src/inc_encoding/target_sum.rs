@@ -153,6 +153,53 @@ mod tests {
     use proptest::prelude::*;
     use rand::RngExt;
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum MockMessageHashError {
+        DeliberateFailure,
+    }
+
+    struct FailingMessageHash;
+
+    impl MessageHash for FailingMessageHash {
+        type Parameter = [u8; 32];
+        type Randomness = [u8; 32];
+        type Error = MockMessageHashError;
+
+        const DIMENSION: usize = 1;
+        const BASE: usize = 2;
+
+        fn rand<R: rand::RngExt>(_rng: &mut R) -> Self::Randomness {
+            [0; 32]
+        }
+
+        fn apply(
+            _parameter: &Self::Parameter,
+            _epoch: u32,
+            _randomness: &Self::Randomness,
+            _message: &[u8; MESSAGE_LENGTH],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Err(MockMessageHashError::DeliberateFailure)
+        }
+    }
+
+    #[test]
+    fn test_encode_propagates_message_hash_error() {
+        type Encoding = TargetSumEncoding<FailingMessageHash, 1>;
+
+        let parameter = [0; 32];
+        let randomness = [0; 32];
+        let message = [0; MESSAGE_LENGTH];
+
+        let result = Encoding::encode(&parameter, &message, &randomness, 0);
+
+        assert!(matches!(
+            result,
+            Err(TargetSumError::HashError(
+                MockMessageHashError::DeliberateFailure
+            ))
+        ));
+    }
+
     const TEST_TARGET_SUM: usize = 115;
     type TestTargetSumEncoding = TargetSumEncoding<PoseidonMessageHash445, TEST_TARGET_SUM>;
 
